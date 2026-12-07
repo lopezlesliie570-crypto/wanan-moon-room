@@ -35,13 +35,17 @@
   let speechParts = [], speechIndex = 0, speechGeneration = 0;
   let engine = null, fileAudio = null, pacedAudio = null, bookVoice = null, toastTimer = 0, uiClock = 0;
   let pace = "slow", softer = true;
+  const mobileAudio = /iPhone|iPad|iPod|Android|MicroMessenger/i.test(navigator.userAgent) ||
+    (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  let recordedPlayback = mobileAudio ? "direct" : "processed";
   try {
     const settings = JSON.parse(localStorage.getItem("moon-room-sound-settings") || "{}");
     if (["normal","slow","slower"].includes(settings.pace)) pace = settings.pace;
     if (typeof settings.softer === "boolean") softer = settings.softer;
+    if (["direct", "processed"].includes(settings.recordedPlayback)) recordedPlayback = settings.recordedPlayback;
   } catch {}
   function saveSoundSettings() {
-    try { localStorage.setItem("moon-room-sound-settings", JSON.stringify({pace, softer})); } catch {}
+    try { localStorage.setItem("moon-room-sound-settings", JSON.stringify({pace, softer, recordedPlayback})); } catch {}
   }
   let mix = {piano: 70};
   try {
@@ -88,7 +92,7 @@
     pacedAudio?.volume(state.volume*Math.min(1,remaining()/5000));
     bookVoice?.volume(state.volume*Math.min(1,remaining()/5000));
     if (remaining() <= 0) { stopSession("时间到了，今晚就到这里。"); return; }
-    setStatus(`${state.playing ? (session.kind === "book-voice" ? session.voiceStatus : session.kind === "speech" ? "轻声读给你听" : session.kind === "quiet" ? "安静陪着你" : "正在轻轻播放") : "已暂停"} · ${remainingLabel()} 后停止`);
+    setStatus(`${state.playing ? (session.voiceStatus || (session.kind === "speech" ? "轻声读给你听" : session.kind === "quiet" ? "安静陪着你" : "正在轻轻播放")) : "已暂停"} · ${remainingLabel()} 后停止`);
     const orb = $("#breathing-orb");
     if (orb) {
       if (state.playing && session.kind === "quiet") {
@@ -296,6 +300,9 @@
     }
     const op = ++operation;
     session = {kind,title,mode:activeMode,...options,breathStart:Date.now(),position:0};
+    if (kind !== "speech" && (kind !== "quiet" || options.sound !== "silent")) {
+      try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch {}
+    }
     state.playing=true; state.deadline=Date.now()+state.minutes*60000;
     $("#playing-title").textContent=title; $("#player").hidden=false; document.body.classList.add("has-player");
     updateControls(); setStatus("正在轻轻打开…");
@@ -329,8 +336,11 @@
       } else if (kind==="recording"||kind==="audio") {
         if (kind==="recording"&&!recording) throw new Error("先在「写给你」里放入一段录音。");
         const audio = new Audio(kind==="audio"?options.src:recording); fileAudio=audio; audio.volume=state.volume;
-        audio.onended=()=>{if(op===operation)finishSession(kind==="audio"?"讲完了。晚安，不用回我。":"录音放完了。晚安。");};
-        audio.onerror=()=>{if(op===operation){pauseSession();showToast(kind==="audio"?"音频暂时没有打开，请联网后重新播放。":"这段录音无法播放，请试试 MP3、M4A 或 WAV。");}};
+        session.voiceStatus = "正在打开音频…";
+        audio.onplaying = () => { if (op === operation) { session.voiceStatus = "正在轻轻播放"; tick(); } };
+        audio.onwaiting = () => { if (op === operation) { session.voiceStatus = "正在缓冲音频…"; tick(); } };
+        audio.onended=()=>{if(op===operation){options.progress?.();finishSession(kind==="audio"?"讲完了。晚安，不用回我。":"录音放完了。晚安。");}};
+        audio.onerror=()=>{if(op===operation){stopSession("",false);showToast(kind==="audio"?"音频文件没能播放。请在微信右上角选择用系统浏览器打开，再点播放。":"这段录音无法播放，请试试 MP3、M4A 或 WAV。");}};
         await audio.play();
         if(op!==operation||!state.playing){audio.pause();return;}
       } else if (options.sound && options.sound!=="silent") {
@@ -342,7 +352,11 @@
       tick();updateControls();
     } catch(error) {
       if(op!==operation)return;
-      stopSession("",false);showToast(error.message || "声音没能打开，请再点一次。");
+      stopSession("",false);
+      const message = error.name === "NotAllowedError"
+        ? "当前浏览器没有放行声音。请用系统浏览器打开网页，再点一次播放。"
+        : kind === "paced" ? "停顿和柔化模式没能播放。请选「直接播放 MP3」，再点播放。" : error.message;
+      showToast(message || "声音没能打开，请再点一次。");
     }
   }
   function pauseSession(reason = "") {
@@ -394,15 +408,33 @@
 
   function trackInfo(id) { return narration.tracks[narrator]?.[id]; }
   function trackSource(info) { return embeddedAudio[info.src] || info.src; }
-  function playTrack(track,title,progress) {
-    const canProcess=window.NIGHT_PACING && (window.AudioContext||window.webkitAudioContext);
+  function playTrack(track,title,progress,direct=false) {
+    const canProcess=!direct && recordedPlayback === "processed" && window.NIGHT_PACING && (window.AudioContext||window.webkitAudioContext);
     return startSession(canProcess?"paced":"audio",title,{src:trackSource(track),progress});
   }
   function readingSettings(soft=true) {
-    return `<div class="listening-settings"><label>朗读速度 <select id="reading-pace"><option value="normal">原速</option><option value="slow">慢一点</option><option value="slower">再慢一点</option></select></label>${soft?'<label class="soft-switch"><input id="reading-softness" type="checkbox">柔化声音</label>':""}</div><p id="pacing-note" class="small-note">${soft?"增减句间停顿，字音按原速播放。柔化会轻收尖锐的高频。":"速度设置调整句间停顿。"}</p>`;
+    return `<div class="listening-settings">${soft?'<label>播放方式 <select id="recorded-playback"><option value="direct">直接播放 MP3</option><option value="processed">停顿与柔化</option></select></label>':""}<label>朗读速度 <select id="reading-pace"><option value="normal">原速</option><option value="slow">慢一点</option><option value="slower">再慢一点</option></select></label>${soft?'<label class="soft-switch"><input id="reading-softness" type="checkbox">柔化声音</label>':""}</div><p id="pacing-note" class="small-note">${soft?"":"速度设置调整句间停顿。"}</p>`;
   }
   function bindReadingSettings() {
     const paceField=$("#reading-pace"), softField=$("#reading-softness");
+    const playbackField=$("#recorded-playback");
+    if (playbackField) {
+      const syncPlayback = () => {
+        const direct = recordedPlayback === "direct";
+        paceField.disabled = softField.disabled = direct;
+        $("#pacing-note").textContent = direct
+          ? "直接播放原录音。需要延长停顿或柔化时，可切换播放方式。"
+          : "增减句间停顿，字音按原速播放。柔化会轻收尖锐的高频。";
+      };
+      playbackField.value = recordedPlayback;
+      syncPlayback();
+      playbackField.onchange = () => {
+        recordedPlayback = playbackField.value;
+        saveSoundSettings();
+        if (["audio", "paced"].includes(session?.kind)) stopSession("", false);
+        syncPlayback();
+      };
+    }
     if(paceField){
       paceField.value=pace;
       paceField.onchange=e=>{pace=e.target.value;saveSoundSettings();if(session?.kind==="paced")$("#pacing-note").textContent="新的停顿速度将在下次打开音频时使用。";};
@@ -511,7 +543,7 @@
   }
   document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>({words:openWords,story:openStories,sound:openSounds,quiet:openQuiet,shelf:()=>library.open()}[b.dataset.mode]()));
   const library=window.NIGHT_LIBRARY?.mount({
-    openSheet,closeSheet,escapeHTML,showToast,loadVoices,readingSettings,bindReadingSettings,
+    openSheet,closeSheet,escapeHTML,showToast,loadVoices,readingSettings,bindReadingSettings,mobileAudio,
     useVoice:value=>{preferredVoice=value;}, voices:()=>ttsVoices,
     playBook:(title, options)=>startSession("book-voice",title,options),
     playOfflineBook:(title,options)=>startSession("speech",title,{...options,book:true}),

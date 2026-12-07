@@ -184,6 +184,7 @@
       }
       const current=chapters[selectedChapter];
       const voiceTrack=current.audioId?app.track(current.audioId):null;
+      const deviceSpeech="speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
       const parts=splitSpeech(current.text);
       const remembered=bookmarks[book.id];
       const offset=remembered?.index===selectedChapter && remembered.part<parts.length ? remembered.part || 0 : 0;
@@ -191,13 +192,13 @@
       <label class="field">选一章<select id="book-chapter">${chapters.map((chapter,i)=>`<option value="${i}">${esc(chapter.title)}</option>`).join("")}</select></label>
       <div class="story-text chapter-text" tabindex="0">${esc(current.text)}</div>
       <div class="book-reader-controls">
-        ${voiceOptions.length?`<label class="field">中文朗读音色<select id="book-voice-select">${voiceOptions.map(voice=>`<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join("")}</select></label>
-        <p class="small-note">首次使用书架音色会准备语音包。想马上听，可以选「用设备朗读」。正文在本机处理。</p>`:'<p class="small-note">此文件使用设备自带的中文语音朗读。</p>'}
+        ${voiceOptions.length?`<label class="field">中文朗读音色<select id="book-voice-select">${voiceTrack?'<option value="chapter-recording">本章录音 · 直接播放 MP3</option>':""}${voiceOptions.map(voice=>`<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join("")}</select></label>
+        <p class="small-note">${voiceTrack?"选择本章录音可以直接播放。其他音色首次需要下载约 185 MB 的语音包。":"本章实时朗读首次需要下载约 185 MB 的语音包。在微信里加载失败时，可用右上角菜单在系统浏览器打开。"}</p>`:'<p class="small-note">文字朗读使用设备自带中文音色。有整章录音时也可以直接播放。</p>'}
         ${app.readingSettings(false)}
         <div class="button-row"><button class="primary" id="read-chapter">${offset?"继续听这一章":"听这一章"}</button>
         ${offset?'<button class="secondary" id="restart-chapter">从头听</button>':""}
         ${voiceOptions.length?'<button class="secondary" id="sample-book-voice">试听音色</button>':""}
-        ${voiceOptions.length && "speechSynthesis" in window && "SpeechSynthesisUtterance" in window?
+        ${voiceOptions.length && deviceSpeech?
           '<button class="secondary" id="read-device">用设备朗读</button>':""}
         ${voiceTrack?'<button class="secondary" id="read-existing-track">听原版肖战AI音频</button>':""}
         <button class="secondary" id="next-chapter" ${selectedChapter+1>=chapters.length?"disabled":""}>下一章</button></div>
@@ -209,16 +210,26 @@
       $("#book-chapter").onchange=e=>reader(book,Number(e.target.value));
       const readIndex=selectedChapter;
       $("#next-chapter").onclick=()=>reader(book,readIndex+1);
+      const select=$("#book-voice-select");
       if(voiceOptions.length) {
-        const select=$("#book-voice-select");
-        select.value=bookVoice;
+        select.value=app.mobileAudio && voiceTrack?"chapter-recording":bookVoice;
+        const updateReadButton=()=>{
+          const direct=select.value==="chapter-recording";
+          $("#read-chapter").textContent=direct?"播放本章录音":offset?"继续听这一章":"听这一章";
+          $("#sample-book-voice").hidden=direct;
+          if($("#restart-chapter"))$("#restart-chapter").hidden=direct;
+          if($("#read-existing-track"))$("#read-existing-track").hidden=direct;
+        };
+        updateReadButton();
         select.onchange=e=>{
+          updateReadButton();
+          if(e.target.value==="chapter-recording")return;
           bookVoice=e.target.value;
           try{localStorage.setItem("moon-room-book-voice",bookVoice);}catch{}
         };
         $("#sample-book-voice").onclick=()=>{
           const name=voiceOptions.find(voice=>voice.id===bookVoice)?.name;
-          app.playTrack({src:window.NIGHT_BOOK_VOICE.sample(bookVoice)},name || "书架音色试听");
+          app.playTrack({src:window.NIGHT_BOOK_VOICE.sample(bookVoice)},name || "书架音色试听",undefined,true);
         };
       }
       function play(index, useDevice = false) {
@@ -228,13 +239,17 @@
         playBook(title,{parts,index,voice:bookVoice,progress:part=>save(book,part>=parts.length?Math.min(readIndex+1,chapters.length-1):readIndex,part>=parts.length?0:part)});
         app.closeSheet();
       }
-      if($("#read-chapter"))$("#read-chapter").onclick=()=>play(offset);
+      function playChapterRecording() {
+        app.playTrack(voiceTrack,`${book.title} · ${current.title}`,()=>save(book,Math.min(readIndex+1,chapters.length-1),0),true);
+        app.closeSheet();
+      }
+      $("#read-chapter").onclick=()=>{
+        if(voiceTrack && (select?.value==="chapter-recording" || (!select && app.mobileAudio)))playChapterRecording();
+        else play(offset);
+      };
       if($("#read-device"))$("#read-device").onclick=()=>play(offset,true);
       if($("#restart-chapter"))$("#restart-chapter").onclick=()=>play(0);
-      if($("#read-existing-track"))$("#read-existing-track").onclick=()=>{
-        app.playTrack(voiceTrack,`${book.title} · ${current.title}`,()=>save(book,Math.min(readIndex+1,chapters.length-1),0));
-        app.closeSheet();
-      };
+      if($("#read-existing-track"))$("#read-existing-track").onclick=playChapterRecording;
       if($("#remove-book"))$("#remove-book").onclick=async()=>{
         try{await storeBooks("readwrite",store=>store.delete(book.id));own=own.filter(item=>item.id!==book.id);delete bookmarks[book.id];open();}
         catch(error){app.showToast(error.message);}
