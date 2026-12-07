@@ -16,7 +16,7 @@
 
   function getWorker() {
     if (worker) return worker;
-    worker = new Worker(new URL("worker.mjs?v=chapter-cache-1", base), { type: "module" });
+    worker = new Worker(new URL("worker.mjs?v=mobile-memory-1", base), { type: "module" });
     worker.onmessage = ({ data }) => {
       const request = requests.get(data.id);
       if (!request) return;
@@ -45,7 +45,7 @@
     if (!requests.size && worker) { worker.terminate(); worker = null; }
   }
 
-  function synthesize(text, voice, status) {
+  function synthesize(text, voice, status, mobile) {
     const id = ++nextId;
     const engine = getWorker();
     let timer;
@@ -67,7 +67,7 @@
       clear, resolve, reject,
       status(data) { if (watching) watch(); status(data); },
     }));
-    engine.postMessage({ type: "speak", id, text, voice });
+    engine.postMessage({ type: "speak", id, text, voice, mobile });
     return {
       audio,
       watch,
@@ -200,6 +200,7 @@
     }
 
     async start({ parts, index = 0, voice, pace, progress, status, mobile, wholeChapter = false }) {
+      this.mobile = mobile;
       this.wholeChapter = wholeChapter;
       if (this.media) this.media.src = URL.createObjectURL(wav(new Float32Array(1600), 16000));
       this.resume().catch(() => {});
@@ -290,7 +291,7 @@
     }
 
     request(text, voice, status) {
-      const request = synthesize(text, voice, status);
+      const request = synthesize(text, voice, status, this.mobile);
       this.pending.add(request);
       request.audio.then(() => { request.ready = true; }, () => {});
       return request;
