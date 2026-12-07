@@ -197,11 +197,11 @@
       <div class="story-text chapter-text" tabindex="0">${esc(current.text)}</div>
       <div class="book-reader-controls">
         ${voiceOptions.length?`<label class="field">中文朗读音色<select id="book-voice-select">${voiceTrack?`<option value="chapter-recording">${recordingLabel} · 直接播放 MP3</option>`:""}${voiceOptions.map(voice=>`<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join("")}</select></label>
-        <p class="small-note">${voiceTrack?"选择本章录音可以直接播放。其他音色首次需要下载约 185 MB 的语音包。":"本章实时朗读首次需要下载约 185 MB 的语音包。在微信里加载失败时，可用右上角菜单在系统浏览器打开。"}</p>`:'<p class="small-note">文字朗读使用设备自带中文音色。有整章录音时也可以直接播放。</p>'}
+        <p class="small-note">实时音色在本机合成。首次约需下载 190 MB，准备时请保持页面在前台。${voiceTrack?"也可以切换到本章 MP3。":"在微信里遇到加载问题，可用右上角菜单在系统浏览器打开。"}</p>`:'<p class="small-note">文字朗读使用设备自带中文音色。有整章录音时也可以直接播放。</p>'}
         ${app.readingSettings(false)}
         <div class="button-row"><button class="primary" id="read-chapter">${offset?"继续听这一章":"听这一章"}</button>
         ${offset?'<button class="secondary" id="restart-chapter">从头听</button>':""}
-        ${voiceOptions.length?'<button class="secondary" id="sample-book-voice">试听音色</button>':""}
+        ${voiceOptions.length?'<button class="secondary" id="sample-live-voice">实时试听</button><button class="secondary" id="sample-book-voice">听参考音色</button>':""}
         ${voiceOptions.length && deviceSpeech?
           '<button class="secondary" id="read-device">用设备朗读</button>':""}
         ${voiceTrack?`<button class="secondary" id="read-existing-track">播放${recordingLabel}</button>`:""}
@@ -216,11 +216,12 @@
       $("#next-chapter").onclick=()=>reader(book,readIndex+1);
       const select=$("#book-voice-select");
       if(voiceOptions.length) {
-        select.value=app.mobileAudio && voiceTrack?"chapter-recording":bookVoice;
+        select.value=bookVoice;
         const updateReadButton=()=>{
           const direct=select.value==="chapter-recording";
           $("#read-chapter").textContent=direct?"播放本章录音":offset?"继续听这一章":"听这一章";
           $("#sample-book-voice").hidden=direct;
+          $("#sample-live-voice").hidden=direct;
           if($("#restart-chapter"))$("#restart-chapter").hidden=direct;
           if($("#read-existing-track"))$("#read-existing-track").hidden=direct;
         };
@@ -234,6 +235,11 @@
         $("#sample-book-voice").onclick=()=>{
           const name=voiceOptions.find(voice=>voice.id===bookVoice)?.name;
           app.playTrack({src:window.NIGHT_BOOK_VOICE.sample(bookVoice)},name || "书架音色试听",undefined,true);
+        };
+        $("#sample-live-voice").onclick=()=>{
+          const name=voiceOptions.find(voice=>voice.id===bookVoice)?.name || "本机音色";
+          app.playBook(`${name} · 实时试听`,{parts:["累了就把手机放一放。别急，今晚可以慢慢睡。"],voice:bookVoice});
+          app.closeSheet();
         };
       }
       function play(index, useDevice = false) {

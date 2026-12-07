@@ -92,7 +92,7 @@
     pacedAudio?.volume(state.volume*Math.min(1,remaining()/5000));
     bookVoice?.volume(state.volume*Math.min(1,remaining()/5000));
     if (remaining() <= 0) { stopSession("时间到了，今晚就到这里。"); return; }
-    setStatus(`${state.playing ? (session.voiceStatus || (session.kind === "speech" ? "轻声读给你听" : session.kind === "quiet" ? "安静陪着你" : "正在轻轻播放")) : "已暂停"} · ${remainingLabel()} 后停止`);
+    setStatus(`${state.playing ? (session.voiceStatus || (session.kind === "speech" ? "轻声读给你听" : session.kind === "quiet" ? "安静陪着你" : "正在轻轻播放")) : (session.pausedStatus || "已暂停")} · ${remainingLabel()} 后停止`);
     const orb = $("#breathing-orb");
     if (orb) {
       if (state.playing && session.kind === "quiet") {
@@ -319,11 +319,17 @@
         const labels = { loading: "正在准备书架音色…", buffering: "正在缓存章节语音…", playing: "轻声读给你听" };
         session.voiceStatus = labels.loading;
         await player.start({
-          ...options, pace,
-          status: status => {
+          ...options, pace, mobile: mobileAudio,
+          status: (status, detail) => {
             if (op !== operation) return;
-            session.voiceStatus = labels[status];
-            tick();
+            if (status === "manual") {
+              session.voiceStatus = "轻声读给你听";
+              pauseSession("声音准备好了 · 点继续播放");
+            } else {
+              session.voiceStatus = status === "loading" && detail?.total
+                ? `准备本机语音 ${detail.completed}/${detail.total}` : labels[status];
+              tick();
+            }
           },
         });
         if (op === operation) finishSession("这一章讲完了。晚安。");
@@ -362,6 +368,7 @@
   function pauseSession(reason = "") {
     if(!session||!state.playing)return;
     state.playing=false;
+    session.pausedStatus=reason;
     if(session.kind==="speech")cancelSpeech();
     if(engine){engine.close();engine=null;}
     if(fileAudio)fileAudio.pause();
@@ -372,7 +379,7 @@
   async function resumeSession() {
     if(!session||state.playing)return;
     if(remaining()<=0){stopSession("定时已经结束。今晚就到这里。");return;}
-    const op=operation;state.playing=true;session.breathStart=Date.now();updateControls();
+    const op=operation;state.playing=true;session.pausedStatus="";session.breathStart=Date.now();updateControls();
     try{
       if(session.kind==="speech")speakPart();
       else if(session.kind==="paced")await pacedAudio.resume();
