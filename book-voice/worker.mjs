@@ -12,6 +12,8 @@ const graphs = [
   ["predict", "moss_tts_local_fixed_sampled_frame.onnx", "moss_tts_local_fixed_sampled_frame_int8.data"],
   ["wave", "moss_audio_tokenizer_decode_full.onnx", "moss_audio_tokenizer_decode_shared.data"],
 ];
+const streamingGraph = "moss_audio_tokenizer_decode_step.onnx";
+const decodeFrames = 8;
 const books = new Map();
 let loading;
 let assetCache;
@@ -78,7 +80,7 @@ function getWeight(name, options) {
   return fetchFile(new URL("weights/" + name, root), options);
 }
 
-async function loadModel(manifest, name, report) {
+async function loadModel(manifest, name, report, concurrency) {
   const { length, chunkSize, chunks, layout } = manifest[name];
   const result = new Uint8Array(length);
   const copy = async (file, index) => {
@@ -97,7 +99,7 @@ async function loadModel(manifest, name, report) {
     report();
   };
   let next = 0;
-  await Promise.all(Array.from({length: Math.min(3, chunks.length)}, async () => {
+  await Promise.all(Array.from({length: Math.min(concurrency, chunks.length)}, async () => {
     while (next < chunks.length) {
       const index = next++;
       await copy(chunks[index], index);
@@ -106,17 +108,18 @@ async function loadModel(manifest, name, report) {
   return result;
 }
 
-async function initialize(status) {
+async function initialize(status, mobile) {
   ort.env.wasm.wasmPaths = root.href;
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+  ort.env.wasm.numThreads = !mobile && self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
   const sessions = {};
   const sidecars = new Map();
   try {
-    const [voiceBytes, tokenizerBytes, modelManifest, wasm] = await Promise.all([
+    const [voiceBytes, tokenizerBytes, modelManifest, wasm, codec] = await Promise.all([
       fetchFile(new URL("voices.json?v=six-voices-1", root)),
       fetchFile(new URL("tokenizer.model", root)),
       getWeight("manifest.json").then(bytes => JSON.parse(new TextDecoder().decode(bytes))),
       fetchFile(new URL("ort-wasm-simd-threaded.wasm.bin", root), { compressed: true }),
+      mobile ? fetchFile(new URL("codec_browser_onnx_meta.json", root)).then(bytes => JSON.parse(new TextDecoder().decode(bytes))) : null,
     ]);
     ort.env.wasm.wasmBinary = wasm;
     const prompts = JSON.parse(new TextDecoder().decode(voiceBytes));
@@ -130,17 +133,22 @@ async function initialize(status) {
     }
     const tokenizer = new SentencePieceProcessor();
     await tokenizer.loadFromB64StringModel(btoa(base64Input));
+    const load = name => loadModel(modelManifest, name, report, mobile ? 1 : 3);
     for (const [key, model, weights] of graphs) {
-      if (!sidecars.has(weights)) sidecars.set(weights, loadModel(modelManifest, weights, report));
-      const [graph, data] = await Promise.all([loadModel(modelManifest, model, report), sidecars.get(weights)]);
+      if (!sidecars.has(weights)) sidecars.set(weights, load(weights));
+      const graphFile = mobile && key === "wave"
+        ? fetchFile(new URL(streamingGraph, root)).then(bytes => { report(); return bytes; })
+        : load(model);
+      const [graph, data] = await Promise.all([graphFile, sidecars.get(weights)]);
       sessions[key] = await ort.InferenceSession.create(graph, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "basic",
+        ...(mobile ? { enableCpuMemArena: false, enableMemPattern: false } : {}),
         externalData: [{ path: weights, data }],
       });
       if (key !== "prefill") sidecars.delete(weights);
     }
-    return { sessions, prompts, tokenizer };
+    return { sessions, prompts, tokenizer, codec };
   } catch (error) {
     await Promise.allSettled(Object.values(sessions).map(session => session.release()));
     throw error;
@@ -186,21 +194,21 @@ function inputRows(tokens, reference, config, templates) {
   };
 }
 
-function splitTokens(tokenizer, text) {
+function splitTokens(tokenizer, text, limit) {
   const normalized = text.trim().replace(/\s+/gu, " ");
   if (!normalized) return [];
   const sections = normalized.match(/[^。！？；，、]+[。！？；，、]*|[。！？；，、]+/gu) || [];
   const result = [];
   let chunk = "";
   for (let section of sections) {
-    if (chunk && tokenizer.encodeIds(chunk + section).length > 64) {
+    if (chunk && tokenizer.encodeIds(chunk + section).length > limit) {
       result.push(tokenizer.encodeIds(chunk));
       chunk = "";
     }
-    if (tokenizer.encodeIds(section).length > 64) {
-      const characters = Array.from(section);
-      while (characters.length > 20) result.push(tokenizer.encodeIds(characters.splice(0, 20).join("")));
-      section = characters.join("");
+    if (tokenizer.encodeIds(section).length > limit) {
+      const ids = tokenizer.encodeIds(section);
+      for (let start=0; start<ids.length; start+=limit) result.push(ids.slice(start,start+limit));
+      continue;
     }
     chunk += section;
   }
@@ -208,14 +216,70 @@ function splitTokens(tokenizer, text) {
   return result;
 }
 
+function codecState(codec) {
+  const state = new Map();
+  for (const spec of codec.streaming_decode.transformer_offsets) {
+    state.set(spec.input_name, { output:spec.output_name, tensor:intTensor([0],spec.shape) });
+  }
+  for (const spec of codec.streaming_decode.attention_caches) {
+    const cacheElements = spec.cache_shape.reduce((size, length) => size*length, 1);
+    const positions = spec.positions_shape.reduce((size, length) => size*length, 1);
+    state.set(spec.offset_input_name, {output:spec.offset_output_name,tensor:intTensor([0],spec.offset_shape)});
+    state.set(spec.cached_keys_input_name, {output:spec.cached_keys_output_name,tensor:new ort.Tensor("float32",new Float32Array(cacheElements),spec.cache_shape)});
+    state.set(spec.cached_values_input_name, {output:spec.cached_values_output_name,tensor:new ort.Tensor("float32",new Float32Array(cacheElements),spec.cache_shape)});
+    state.set(spec.cached_positions_input_name, {output:spec.cached_positions_output_name,tensor:new ort.Tensor("int32",new Int32Array(positions).fill(-1),spec.positions_shape)});
+  }
+  return state;
+}
+
+function copyMono(decoded, output, offset) {
+  const [, channels, stride] = decoded.audio.dims;
+  const length = Math.min(stride, Number(decoded.audio_lengths.data[0]));
+  if (!Number.isInteger(length) || length <= 0 || offset + length > output.length) throw new Error("这段音频未能打开，请重试。");
+  const raw = decoded.audio.data;
+  for (let channel=0; channel<channels; channel++) {
+    for (let index=0; index<length; index++) output[offset+index] += raw[channel*stride+index]/channels;
+  }
+  return length;
+}
+
+async function decodeAudio(session, frames, quantizers, codec, cancelled) {
+  const total = frames.length / quantizers;
+  const step = codec ? decodeFrames : total;
+  const samples = new Float32Array(total * (codec?.codec_config.downsample_rate || 3840));
+  const state = codec ? codecState(codec) : new Map();
+  let offset = 0;
+  try {
+    for (let start=0; start<total && !cancelled(); start+=step) {
+      const count = Math.min(step,total-start);
+      const codes = intTensor(frames.slice(start*quantizers,(start+count)*quantizers),[1,count,quantizers]);
+      const length = intTensor([count],[1]);
+      const feeds = {audio_codes:codes,audio_code_lengths:length};
+      for (const [name,entry] of state) feeds[name]=entry.tensor;
+      const result = await session.run(feeds).finally(() => { codes.dispose(); length.dispose(); });
+      try {
+        offset += copyMono(result,samples,offset);
+        for (const entry of state.values()) {
+          entry.tensor.dispose();
+          entry.tensor = result[entry.output];
+          delete result[entry.output];
+        }
+      } finally { disposeTensors(result); }
+    }
+    return cancelled() ? null : offset===samples.length ? samples : samples.slice(0,offset);
+  } finally {
+    for (const entry of state.values()) entry.tensor.dispose();
+  }
+}
+
 async function speak(engine, text, voice, cancelled) {
-  const { sessions, tokenizer, prompts } = engine;
+  const { sessions, tokenizer, prompts, codec } = engine;
   const { config, templates, voices } = prompts;
   const reference = voices[voice];
   if (!reference) throw new Error("这个音色暂不可用。");
   const output = [];
   const normalized = /[。！？….!?]$/u.test(text.trim()) ? text : text + "。";
-  for (const tokens of splitTokens(tokenizer, normalized)) {
+  for (const tokens of splitTokens(tokenizer, normalized, codec ? 36 : 64)) {
     if (cancelled()) return null;
     const { count, inputs } = inputRows(tokens, reference, config, templates);
     let encoding;
@@ -270,24 +334,9 @@ async function speak(engine, text, voice, cancelled) {
     }
     const frameCount = frames.length / frameTokenCount;
     if (frameCount < 2) throw new Error("这段文字暂时没有生成语音，请重试。");
-    const waveFeeds = {
-      audio_codes: intTensor(frames, [1, frameCount, frameTokenCount]),
-      audio_code_lengths: intTensor([frameCount], [1]),
-    };
-    const decoded = await sessions.wave.run(waveFeeds).finally(() => disposeTensors(waveFeeds));
-    try {
-      const [ , channels, stride ] = decoded.audio.dims;
-      const length = Math.min(stride, Number(decoded.audio_lengths.data[0]));
-      if (!Number.isInteger(length) || length <= 0) throw new Error("这段音频未能打开，请重试。");
-      const mono = new Float32Array(length);
-      const raw = decoded.audio.data;
-      for (let channel = 0; channel < channels; channel++) {
-        for (let index = 0; index < length; index++) mono[index] += raw[channel * stride + index] / channels;
-      }
-      output.push(mono);
-    } finally {
-      disposeTensors(decoded);
-    }
+    const mono = await decodeAudio(sessions.wave,frames,frameTokenCount,codec,cancelled);
+    if (!mono) return null;
+    output.push(mono);
   }
   return output;
 }
@@ -299,14 +348,14 @@ self.onmessage = ({ data }) => {
     return;
   }
   if (data.type !== "speak" || typeof data.text !== "string" || data.text.length > 160) return;
-  const { id, text, voice } = data;
+  const { id, text, voice, mobile } = data;
   books.set(id, true);
   queue = queue.then(async () => {
     if (!books.has(id)) return;
     try {
       if (!loading) {
         send(id, "loading");
-        loading = initialize((completed, total) => send(id, "loading", { completed, total })).catch(error => { loading = null; throw error; });
+        loading = initialize((completed, total) => send(id, "loading", { completed, total }),mobile).catch(error => { loading = null; throw error; });
       }
       const engine = await loading;
       if (!books.has(id)) return;
