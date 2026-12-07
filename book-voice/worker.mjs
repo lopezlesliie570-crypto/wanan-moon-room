@@ -163,6 +163,10 @@ function feedPast(feeds, encoding) {
   }
 }
 
+function disposeTensors(tensors) {
+  for (const tensor of Object.values(tensors || {})) tensor.dispose();
+}
+
 function inputRows(tokens, reference, config, templates) {
   const width = config.n_vq + 1;
   const rows = [];
@@ -214,46 +218,76 @@ async function speak(engine, text, voice, cancelled) {
   for (const tokens of splitTokens(tokenizer, normalized)) {
     if (cancelled()) return null;
     const { count, inputs } = inputRows(tokens, reference, config, templates);
-    let encoding = await sessions.prefill.run(inputs);
+    let encoding;
     const frameTokenCount = config.n_vq;
     const codebook = 1024;
     const seen = intTensor(new Int32Array(frameTokenCount * codebook), [1, frameTokenCount, codebook]);
     const frames = [];
-    for (let frame = 0; frame < 375; frame++) {
-      if (frame % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-      if (cancelled()) return null;
-      const prior = await sessions.predict.run({
-        global_hidden: hidden(encoding),
-        repetition_seen_mask: seen,
-        assistant_random_u: floatTensor([Math.random()], [1]),
-        audio_random_u: floatTensor(Array.from({ length: frameTokenCount }, () => Math.random()), [1, frameTokenCount]),
-      });
-      if (!Number(prior.should_continue.data[0])) break;
-      const codes = Array.from(prior.frame_token_ids.data, Number);
-      frames.push(...codes);
-      codes.forEach((code, channel) => { if (code >= 0 && code < codebook) seen.data[channel * codebook + code] = 1; });
-      const feeds = {
-        input_ids: intTensor([config.audio_assistant_slot_token_id, ...codes], [1, 1, frameTokenCount + 1]),
-        past_valid_lengths: intTensor([count + frame], [1]),
-      };
-      feedPast(feeds, encoding);
-      encoding = await sessions.decode.run(feeds);
+    try {
+      encoding = await sessions.prefill.run(inputs).finally(() => disposeTensors(inputs));
+      for (let frame = 0; frame < 375; frame++) {
+        if (frame % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+        if (cancelled()) return null;
+        const promptHidden = hidden(encoding);
+        const random = {
+          assistant_random_u: floatTensor([Math.random()], [1]),
+          audio_random_u: floatTensor(Array.from({ length: frameTokenCount }, () => Math.random()), [1, frameTokenCount]),
+        };
+        const prior = await sessions.predict.run({
+          global_hidden: promptHidden,
+          repetition_seen_mask: seen,
+          ...random,
+        }).finally(() => {
+          if (promptHidden !== encoding.global_hidden) promptHidden.dispose();
+          disposeTensors(random);
+        });
+        let codes;
+        try {
+          if (!Number(prior.should_continue.data[0])) break;
+          codes = Array.from(prior.frame_token_ids.data, Number);
+        } finally {
+          disposeTensors(prior);
+        }
+        frames.push(...codes);
+        codes.forEach((code, channel) => { if (code >= 0 && code < codebook) seen.data[channel * codebook + code] = 1; });
+        const feeds = {
+          input_ids: intTensor([config.audio_assistant_slot_token_id, ...codes], [1, 1, frameTokenCount + 1]),
+          past_valid_lengths: intTensor([count + frame], [1]),
+        };
+        try {
+          feedPast(feeds, encoding);
+          const updated = await sessions.decode.run(feeds);
+          disposeTensors(encoding);
+          encoding = updated;
+        } finally {
+          feeds.input_ids.dispose();
+          feeds.past_valid_lengths.dispose();
+        }
+      }
+    } finally {
+      disposeTensors(encoding);
+      seen.dispose();
     }
     const frameCount = frames.length / frameTokenCount;
     if (frameCount < 2) throw new Error("这段文字暂时没有生成语音，请重试。");
-    const decoded = await sessions.wave.run({
+    const waveFeeds = {
       audio_codes: intTensor(frames, [1, frameCount, frameTokenCount]),
       audio_code_lengths: intTensor([frameCount], [1]),
-    });
-    const [ , channels, stride ] = decoded.audio.dims;
-    const length = Math.min(stride, Number(decoded.audio_lengths.data[0]));
-    if (!Number.isInteger(length) || length <= 0) throw new Error("这段音频未能打开，请重试。");
-    const mono = new Float32Array(length);
-    const raw = decoded.audio.data;
-    for (let channel = 0; channel < channels; channel++) {
-      for (let index = 0; index < length; index++) mono[index] += raw[channel * stride + index] / channels;
+    };
+    const decoded = await sessions.wave.run(waveFeeds).finally(() => disposeTensors(waveFeeds));
+    try {
+      const [ , channels, stride ] = decoded.audio.dims;
+      const length = Math.min(stride, Number(decoded.audio_lengths.data[0]));
+      if (!Number.isInteger(length) || length <= 0) throw new Error("这段音频未能打开，请重试。");
+      const mono = new Float32Array(length);
+      const raw = decoded.audio.data;
+      for (let channel = 0; channel < channels; channel++) {
+        for (let index = 0; index < length; index++) mono[index] += raw[channel * stride + index] / channels;
+      }
+      output.push(mono);
+    } finally {
+      disposeTensors(decoded);
     }
-    output.push(mono);
   }
   return output;
 }
