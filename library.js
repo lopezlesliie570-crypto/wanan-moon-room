@@ -183,7 +183,11 @@
         $("#back-shelf").onclick=open;return;
       }
       const current=chapters[selectedChapter];
-      const voiceTrack=current.audioId?app.track(current.audioId):null;
+      const studyRecording = book.category === "study" && collections.includes(book) &&
+        location.protocol !== "file:" && !window.NIGHT_SOURCE;
+      const voiceTrack = current.audioId?app.track(current.audioId):studyRecording
+        ? {src:`books/${book.id}-${String(selectedChapter+1).padStart(2,"0")}.mp3`} : null;
+      const recordingLabel = studyRecording?"MOSS Nano 预置录音":"肖战AI 预置录音";
       const deviceSpeech="speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
       const parts=splitSpeech(current.text);
       const remembered=bookmarks[book.id];
@@ -192,7 +196,7 @@
       <label class="field">选一章<select id="book-chapter">${chapters.map((chapter,i)=>`<option value="${i}">${esc(chapter.title)}</option>`).join("")}</select></label>
       <div class="story-text chapter-text" tabindex="0">${esc(current.text)}</div>
       <div class="book-reader-controls">
-        ${voiceOptions.length?`<label class="field">中文朗读音色<select id="book-voice-select">${voiceTrack?'<option value="chapter-recording">本章录音 · 直接播放 MP3</option>':""}${voiceOptions.map(voice=>`<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join("")}</select></label>
+        ${voiceOptions.length?`<label class="field">中文朗读音色<select id="book-voice-select">${voiceTrack?`<option value="chapter-recording">${recordingLabel} · 直接播放 MP3</option>`:""}${voiceOptions.map(voice=>`<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join("")}</select></label>
         <p class="small-note">${voiceTrack?"选择本章录音可以直接播放。其他音色首次需要下载约 185 MB 的语音包。":"本章实时朗读首次需要下载约 185 MB 的语音包。在微信里加载失败时，可用右上角菜单在系统浏览器打开。"}</p>`:'<p class="small-note">文字朗读使用设备自带中文音色。有整章录音时也可以直接播放。</p>'}
         ${app.readingSettings(false)}
         <div class="button-row"><button class="primary" id="read-chapter">${offset?"继续听这一章":"听这一章"}</button>
@@ -200,7 +204,7 @@
         ${voiceOptions.length?'<button class="secondary" id="sample-book-voice">试听音色</button>':""}
         ${voiceOptions.length && deviceSpeech?
           '<button class="secondary" id="read-device">用设备朗读</button>':""}
-        ${voiceTrack?'<button class="secondary" id="read-existing-track">听原版肖战AI音频</button>':""}
+        ${voiceTrack?`<button class="secondary" id="read-existing-track">播放${recordingLabel}</button>`:""}
         <button class="secondary" id="next-chapter" ${selectedChapter+1>=chapters.length?"disabled":""}>下一章</button></div>
         ${book.category==="mine"?'<details><summary>管理这本书</summary><button class="secondary" id="remove-book">从我的书架移除</button></details>':""}
       </div>`;
