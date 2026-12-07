@@ -16,7 +16,7 @@
 
   function getWorker() {
     if (worker) return worker;
-    worker = new Worker(new URL("worker.mjs?v=mobile-local-voice-2", base), { type: "module" });
+    worker = new Worker(new URL("worker.mjs?v=chapter-cache-1", base), { type: "module" });
     worker.onmessage = ({ data }) => {
       const request = requests.get(data.id);
       if (!request) return;
@@ -39,6 +39,10 @@
       worker = null;
     };
     return worker;
+  }
+
+  function releaseWorker() {
+    if (!requests.size && worker) { worker.terminate(); worker = null; }
   }
 
   function synthesize(text, voice, status) {
@@ -104,6 +108,45 @@
     return batches;
   }
 
+  const chapterCachePrefix = "moon-room-rendered-chapter-v1-";
+
+  async function chapterCache(parts, voice, pace) {
+    if (!globalThis.caches || !globalThis.crypto?.subtle) throw new Error("当前浏览器无法保存整章语音。请用系统浏览器打开，或选「边合成边听」。");
+    const input = new TextEncoder().encode(JSON.stringify([voice, pace, parts]));
+    const hash = await crypto.subtle.digest("SHA-256", input);
+    const key = chapterCachePrefix + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,"0")).join("");
+    const old = (await caches.keys()).filter(name => name.startsWith(chapterCachePrefix) && name !== key);
+    const cache = await caches.open(key);
+    // Keep interrupted or recent chapters while limiting audio storage on phones.
+    await Promise.all(old.slice(0, Math.max(0, old.length - 2)).map(name => caches.delete(name)));
+    return cache;
+  }
+
+  function compactAudio(audio, hold) {
+    const rate = audio.rate / 2;
+    const padding = Math.round(hold * rate / 1000);
+    const parts = audio.buffers.map(buffer => new Float32Array(buffer));
+    const length = parts.reduce((n, part) => n + Math.ceil(part.length / 2) + padding, 0);
+    const pcm = new ArrayBuffer(length * 2);
+    const data = new DataView(pcm);
+    let offset = 0;
+    for (const part of parts) {
+      for (let index = 0; index < part.length; index += 2) {
+        const value = (part[index] + (part[index+1] ?? part[index])) / 2;
+        data.setInt16(2 * offset++, Math.round(Math.max(-1, Math.min(1, value)) * 32767), true);
+      }
+      offset += padding;
+    }
+    return pcm;
+  }
+
+  function expandAudio(pcm) {
+    const source = new DataView(pcm);
+    const audio = new Float32Array(pcm.byteLength / 2);
+    for (let i=0; i<audio.length; i++) audio[i] = source.getInt16(i * 2, true) / 32768;
+    return audio.buffer;
+  }
+
   class Player {
     constructor() {
       const AudioContextType = window.AudioContext || window.webkitAudioContext;
@@ -128,6 +171,7 @@
 
     async resume() {
       this.paused = false;
+      this.unpause?.();
       if (this.context) await this.context.resume();
       else if (this.media.src) await this.media.play();
     }
@@ -143,6 +187,8 @@
       this.closed = true;
       this.pending.forEach(request=>request.close());
       this.pending.clear();
+      this.unpause?.();
+      if (this.wholeChapter) releaseWorker();
       this.source?.stop();
       this.context?.close().catch(() => {});
       if (this.finishMedia) this.finishMedia();
@@ -153,21 +199,30 @@
       }
     }
 
-    async start({ parts, index = 0, voice, pace, progress, status, mobile }) {
+    async start({ parts, index = 0, voice, pace, progress, status, mobile, wholeChapter = false }) {
+      this.wholeChapter = wholeChapter;
       if (this.media) this.media.src = URL.createObjectURL(wav(new Float32Array(1600), 16000));
       this.resume().catch(() => {});
       if(this.closed)return;
       const batches = chaptersToBatches(parts, index, mobile);
       const hold = pace === "slower" ? 560 : pace === "slow" ? 340 : 100;
       if (!batches.length) return;
+      if (wholeChapter) {
+        await this.prepareChapter({ parts, index, voice, pace, progress, status, mobile, hold });
+        return;
+      }
       const queue = [];
       let queued = 0;
+      let completed = 0;
       const fill = () => {
-        while (!this.closed && queue.length < LOOKAHEAD && queued < batches.length) {
+        while (!this.closed && queue.length < (mobile ? 2 : LOOKAHEAD) && queued < batches.length) {
           const batch = batches[queued++];
           const request = this.request(batch.text, voice, phase => {
             if (phase.type === "loading") status("loading", phase);
           });
+          request.audio.then(audio => {
+            if (audio) status("renderProgress", {completed:++completed,total:batches.length});
+          }, () => {});
           queue.push({ batch, request });
         }
       };
@@ -189,6 +244,49 @@
         await this.playBuffer(audio.buffers, audio.rate, hold, status);
         if (!this.closed) progress?.(batch.next);
       }
+    }
+
+    async prepareChapter({parts,index,voice,pace,progress,status,mobile,hold}) {
+      // Always key and render the complete chapter. A bookmark only affects playback.
+      const batches = chaptersToBatches(parts, 0, true);
+      const total = batches.length;
+      status("caching", {completed:0,total});
+      const cache = await chapterCache(parts, voice, pace);
+      const address = part => new URL(`chapter-segments/${part}`, base);
+      for (let i=0; i<total && !this.closed; i++) {
+        await this.waitUntilResumed();
+        if (this.closed) return;
+        const key = address(i);
+        if (!(await cache.match(key))) {
+          const request = this.request(batches[i].text, voice, phase => {
+            if (phase.type === "loading") status("loading", phase);
+            else status("caching", {completed:i,total});
+          });
+          request.watch();
+          const audio = await request.audio;
+          this.pending.delete(request);
+          if (this.closed || !audio) return;
+          try { await cache.put(key, new Response(compactAudio(audio, hold))); }
+          catch { throw new Error("手机存储空间不足，整章音频未能保存。可以切换「边合成边听」。"); }
+        }
+        status("caching", {completed:i+1,total});
+      }
+      if (this.closed) return;
+      if (mobile) releaseWorker();
+      const start = batches.findIndex(batch => batch.next > index);
+      for (let i=Math.max(0,start); i<total && !this.closed; i++) {
+        await this.waitUntilResumed();
+        if (this.closed) return;
+        const found = await cache.match(address(i));
+        if (!found) throw new Error("本章音频缓存被浏览器清理了。请再点一次整章生成。");
+        await this.playBuffer([expandAudio(await found.arrayBuffer())], 24000, 0, status);
+        if (!this.closed) progress?.(batches[i].next);
+      }
+    }
+
+    async waitUntilResumed() {
+      if (this.paused && !this.closed) await new Promise(resolve => { this.unpause = resolve; });
+      this.unpause = null;
     }
 
     request(text, voice, status) {

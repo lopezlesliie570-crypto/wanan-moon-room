@@ -84,15 +84,18 @@
       request.onupgradeneeded=()=>request.result.createObjectStore("books",{keyPath:"id"});
       request.onsuccess=()=>resolve(request.result);
       request.onerror=()=>reject(new Error("本机书架无法打开。"));
+      request.onblocked=()=>reject(new Error("本机书架被另一个页面占用，请关闭其他小屋页面后重试。"));
     });
   }
   async function storeBooks(mode, operate) {
     const db=await openStorage();
     try {
       return await new Promise((resolve,reject)=>{
-        const tx=db.transaction("books",mode);
+        let tx;
+        try { tx=db.transaction("books",mode,{durability:"strict"}); }
+        catch { tx=db.transaction("books",mode); }
         const request=operate(tx.objectStore("books"));
-        tx.oncomplete=()=>resolve(request.result);
+        tx.oncomplete=()=>resolve(request?.result);
         tx.onabort=tx.onerror=()=>reject(new Error("本机书架无法保存，请检查浏览器存储空间。"));
       });
     } finally { db.close(); }
@@ -101,7 +104,9 @@
   function mount(app) {
     const esc=app.escapeHTML;
     const collections=window.NIGHT_BOOKS || [];
-    let own=null, booksLoading, category="all", selectedChapter=0;
+    let own=null, booksLoading, storageError="", category="all", selectedChapter=0;
+    let chapterMode="whole";
+    try { if(localStorage.getItem("moon-room-chapter-mode")==="live")chapterMode="live"; } catch {}
     let bookmarks={};
     try { bookmarks=JSON.parse(localStorage.getItem("moon-room-bookmarks") || "{}") || {}; } catch {}
     const voiceOptions=window.NIGHT_BOOK_VOICE?.voices || [];
@@ -123,15 +128,15 @@
     function open() {
       app.openSheet("夜读书架","shelf");
       draw();
-      if(!booksLoading) {
-        booksLoading=storeBooks("readonly",store=>store.getAll()).catch(()=>[]).then(books=>{
+      if(!booksLoading && !own) {
+        storageError="";
+        booksLoading=storeBooks("readonly",store=>store.getAll()).then(books=>{
           own=books.map(book=>{
             const restored=restoreChapterLayout(book,bookmarks[book.id]);
             if(restored.bookmark)bookmarks[book.id]=restored.bookmark;
             return restored.book;
           });
-          if($("#shelf-grid"))draw();
-        });
+        }).catch(error=>{storageError=error.message;}).finally(()=>{booksLoading=null;if($("#shelf-grid"))draw();});
       }
     }
 
@@ -141,7 +146,7 @@
       const featured=collections.map(entry=>{
         if(!entry.localFile)return entry;
         const titles=[entry.title,...entry.localFile.aliases].map(normalizeTitle);
-        const saved=own.find(book=>book.chapters?.length && titles.includes(normalizeTitle(book.title)));
+        const saved=own.find(book=>book.chapters?.length && (book.entryId===entry.id || titles.includes(normalizeTitle(book.title))));
         if(!saved)return entry;
         used.add(saved.id);
         return {...saved,title:entry.title,author:entry.author,tag:entry.tag,tone:entry.tone,shelfCategory:entry.category};
@@ -150,7 +155,47 @@
     }
 
     function normalizeTitle(title) {
-      return title.normalize("NFKC").replace(/[《》\s]/gu,"").replace(/\.txt$/i,"");
+      return title.normalize("NFKC").replace(/[《》\s]/gu,"").replace(/\.txt$/i,"").replace(/\(\d+[-–—]\d+章\)$/u,"").replace(/_qinkan\.net$/i,"");
+    }
+
+    function backupShelf() {
+      const idSet=new Set(own.map(book=>book.id));
+      const positions=Object.fromEntries(Object.entries(bookmarks).filter(([id])=>idSet.has(id)));
+      const file=new Blob([JSON.stringify({type:"moon-room-shelf",version:1,books:own,positions})],{type:"application/json"});
+      const url=URL.createObjectURL(file);
+      const link=document.createElement("a");
+      link.href=url;
+      link.download="晚安小屋-书架备份.json";
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),10000);
+    }
+
+    async function restoreShelf(file) {
+      if(!file)return;
+      try {
+        if(file.size>64*1024*1024)throw new Error("书架备份文件过大。");
+        const backup=JSON.parse(await file.text());
+        if(backup?.type!=="moon-room-shelf" || backup.version!==1 || !Array.isArray(backup.books))throw new Error("请选择晚安小屋导出的书架备份。");
+        const existing=new Set((own || []).map(book=>book.id));
+        const recovered=[];
+        for(const book of backup.books) {
+          if(!/^local-[\w.-]{1,100}$/u.test(book?.id) || typeof book.title!=="string" || !book.title.trim() ||
+             !Array.isArray(book.chapters) || !book.chapters.length || book.chapters.some(chapter=>
+               typeof chapter?.title!=="string" || typeof chapter.text!=="string"))throw new Error("备份里有无法识别的书籍。");
+          if(existing.has(book.id))continue;
+          existing.add(book.id);
+          recovered.push({id:book.id,entryId:typeof book.entryId==="string"?book.entryId:undefined,title:book.title.slice(0,80),
+            author:"仅本机",tag:"我的书",category:"mine",chapterLayout:CHAPTER_LAYOUT,chapters:book.chapters.map(({title,text})=>({title,text}))});
+        }
+        if(recovered.length)await storeBooks("readwrite",store=>{for(const book of recovered)store.put(book);});
+        own=(own || []).concat(recovered);
+        for(const book of recovered) {
+          const mark=backup.positions?.[book.id];
+          if(Number.isInteger(mark?.index)&&mark.index>=0&&mark.index<book.chapters.length&&Number.isInteger(mark.part)&&mark.part>=0)save(book,mark.index,mark.part);
+        }
+        draw();
+        app.showToast(recovered.length?`已恢复 ${recovered.length} 本书。`:"这些书已经在当前书架中。");
+      }catch(error){app.showToast(error instanceof SyntaxError?"读取失败，请选择晚安小屋的 JSON 备份。":error.message);}
     }
 
     function draw() {
@@ -158,8 +203,15 @@
       $("#sheet-body").innerHTML=`<div class="shelf-toolbar">
         <button class="secondary" id="add-book">＋ 放进自己的书</button>
         <button class="secondary" id="daily-reading">今天听一小段</button>
+        <button class="secondary" id="shelf-backup" ${own?.length?"":"disabled"}>备份书架</button>
+        <button class="secondary" id="shelf-restore" ${own?"":"disabled"}>恢复备份</button>
+        <input id="shelf-backup-file" type="file" accept=".json,application/json" hidden>
       </div><div class="mood-tabs" aria-label="书架分类">${categories.map(([key,label])=>`<button class="mood-tab ${key===category?"selected":""}" data-category="${key}" aria-pressed="${key===category}">${label}</button>`).join("")}</div>
-      <div id="shelf-grid" class="shelf-grid">${!own?"<p>正在打开书架…</p>":visible.map(book=>`<button class="book-card book-${esc(book.tone || "moss")}" data-book="${esc(book.id)}"><span>${esc(book.tag)}</span><strong>${esc(book.title)}</strong><small>${esc(book.author)}${bookmarks[book.id]?.part?" · 有听读进度":""}</small></button>`).join("") || "<p>你的本机书架还是空的，可以粘贴文字或放入 TXT。</p>"}</div>`;
+      <div id="shelf-grid" class="shelf-grid">${storageError?`<p role="status">${esc(storageError)} <button class="secondary" id="retry-shelf">重试打开书架</button></p>`:!own?"<p>正在打开书架…</p>":visible.map(book=>`<button class="book-card book-${esc(book.tone || "moss")}" data-book="${esc(book.id)}"><span>${esc(book.tag)}</span><strong>${esc(book.title)}</strong><small>${esc(book.author)}${bookmarks[book.id]?.part?" · 有听读进度":""}</small></button>`).join("") || "<p>你的本机书架还是空的，可以粘贴文字或放入 TXT。</p>"}</div>`;
+      if($("#retry-shelf"))$("#retry-shelf").onclick=open;
+      $("#shelf-backup").onclick=backupShelf;
+      $("#shelf-restore").onclick=()=>$("#shelf-backup-file").click();
+      $("#shelf-backup-file").onchange=event=>restoreShelf(event.target.files[0]);
       $all("[data-category]").forEach(button=>button.onclick=()=>{category=button.dataset.category;draw();});
       $all("[data-book]").forEach(button=>button.onclick=()=>{
         const book=visible.find(item=>item.id===button.dataset.book);
@@ -197,7 +249,8 @@
       <div class="story-text chapter-text" tabindex="0">${esc(current.text)}</div>
       <div class="book-reader-controls">
         ${voiceOptions.length?`<label class="field">中文朗读音色<select id="book-voice-select">${voiceTrack?`<option value="chapter-recording">${recordingLabel} · 直接播放 MP3</option>`:""}${voiceOptions.map(voice=>`<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join("")}</select></label>
-        <p class="small-note">实时音色在本机合成。首次约需下载 190 MB，准备时请保持页面在前台。${voiceTrack?"也可以切换到本章 MP3。":"在微信里遇到加载问题，可用右上角菜单在系统浏览器打开。"}</p>`:'<p class="small-note">文字朗读使用设备自带中文音色。有整章录音时也可以直接播放。</p>'}
+        <label class="field" id="chapter-mode-field">章节播放方式<select id="chapter-mode"><option value="whole">整章生成后播放</option><option value="live">边合成边听</option></select></label>
+        <p class="small-note">整章模式会先缓存完整章，然后开始播放。首次约需下载 190 MB 的本机语音包，准备时请保持页面在前台。${voiceTrack?"也可以切换到本章 MP3。":"在微信里遇到加载问题，可用右上角菜单在系统浏览器打开。"}</p>`:'<p class="small-note">文字朗读使用设备自带中文音色。有整章录音时也可以直接播放。</p>'}
         ${app.readingSettings(false)}
         <div class="button-row"><button class="primary" id="read-chapter">${offset?"继续听这一章":"听这一章"}</button>
         ${offset?'<button class="secondary" id="restart-chapter">从头听</button>':""}
@@ -216,12 +269,19 @@
       $("#next-chapter").onclick=()=>reader(book,readIndex+1);
       const select=$("#book-voice-select");
       if(voiceOptions.length) {
+        const modeField=$("#chapter-mode");
+        modeField.value=chapterMode;
+        modeField.onchange=()=>{
+          chapterMode=modeField.value;
+          try {localStorage.setItem("moon-room-chapter-mode",chapterMode);}catch{}
+        };
         select.value=bookVoice;
         const updateReadButton=()=>{
           const direct=select.value==="chapter-recording";
           $("#read-chapter").textContent=direct?"播放本章录音":offset?"继续听这一章":"听这一章";
           $("#sample-book-voice").hidden=direct;
           $("#sample-live-voice").hidden=direct;
+          $("#chapter-mode-field").hidden=direct;
           if($("#restart-chapter"))$("#restart-chapter").hidden=direct;
           if($("#read-existing-track"))$("#read-existing-track").hidden=direct;
         };
@@ -246,7 +306,7 @@
         save(book,readIndex,index);
         const title=`${book.title} · ${current.title}`;
         const playBook=voiceOptions.length && !useDevice?app.playBook:app.playOfflineBook;
-        playBook(title,{parts,index,voice:bookVoice,progress:part=>save(book,part>=parts.length?Math.min(readIndex+1,chapters.length-1):readIndex,part>=parts.length?0:part)});
+        playBook(title,{parts,index,voice:bookVoice,wholeChapter:chapterMode==="whole"&&!useDevice,progress:part=>save(book,part>=parts.length?Math.min(readIndex+1,chapters.length-1):readIndex,part>=parts.length?0:part)});
         app.closeSheet();
       }
       function playChapterRecording() {
@@ -268,7 +328,7 @@
     function importForm(entry) {
       app.openSheet(entry?.title || "放进自己的书","shelf");
       const intro=entry
-        ? "首次在这个浏览器打开，选择一次 TXT 就能在小屋里直接阅读和朗读。以后从这张书卡点开即可。"
+        ? "TXT 保存在当前浏览器。以后用同一个浏览器打开小屋，从这张书卡继续读。"
         : `可以粘贴文字或选 TXT 文件，每本最多 ${MAX_TEXT_MB} MB。书存放在当前浏览器，目录按原有章节标题显示。`;
       $("#sheet-body").innerHTML=`<p class="sheet-intro">${intro}</p>
         <form id="book-import"><label class="field">书名<input id="book-name" maxlength="80" placeholder="例如：我想慢慢读的那本书" value="${esc(entry?.title || "")}" ${entry?"readonly":""}></label>
@@ -287,6 +347,7 @@
       };
       $("#book-import").onsubmit=async event=>{
         event.preventDefault();
+        try { navigator.storage?.persist?.().catch(()=>{}); } catch {}
         const form=event.currentTarget;
         const status=$("#import-status"), button=form.querySelector("[type=submit]");
         button.disabled=true;
@@ -305,9 +366,15 @@
           if(text.includes("\0") || /^\s*<(?:!doctype|html)\b/i.test(text))throw new Error("文件需要是纯文本 TXT。");
           const chapters=splitChapters(formatLocalText(text,entry?.localFile));
           if(!chapters.length)throw new Error("没有读到可用的正文。");
-          const book={id:"local-"+(window.crypto?.randomUUID?.() || (Date.now()+"-"+Math.random().toString(36).slice(2))),title:name,author:"仅本机",tag:"我的书",category:"mine",chapterLayout:CHAPTER_LAYOUT,chapters};
           await booksLoading;
-          await storeBooks("readwrite",store=>store.put(book));own.push(book);
+          if(!own)own=await storeBooks("readonly",store=>store.getAll());
+          const existing=own.find(item=>entry ? item.entryId===entry.id || normalizeTitle(item.title)===normalizeTitle(name)
+            : normalizeTitle(item.title)===normalizeTitle(name) && item.chapters.length===chapters.length &&
+              item.chapters.every((chapter,i)=>chapter.title===chapters[i].title&&chapter.text===chapters[i].text));
+          const book={id:existing?.id || "local-"+(entry?.id || window.crypto?.randomUUID?.() || Date.now()),entryId:entry?.id,title:name,author:"仅本机",tag:"我的书",category:"mine",chapterLayout:CHAPTER_LAYOUT,chapters};
+          await storeBooks("readwrite",store=>store.put(book));
+          own=own.filter(item=>item.id!==book.id).concat(book);
+          app.showToast("已保存到当前浏览器的书架，下次可以直接打开。");
           if(entry && form.isConnected)reader({...book,title:entry.title,author:entry.author,tone:entry.tone},firstStory(book));
           else {category="mine";if(form.isConnected)open();}
         } catch(error){status.textContent=error.message;} finally {button.disabled=false;}

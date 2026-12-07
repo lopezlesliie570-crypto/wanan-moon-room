@@ -70,6 +70,18 @@
     updateGreeting();
   }
   function setStatus(text) { $("#playing-status").textContent = text; }
+  const bookProgress = document.createElement("progress");
+  bookProgress.hidden = true;
+  bookProgress.setAttribute("aria-label", "书架语音加载与缓存进度");
+  bookProgress.style.cssText = "display:block;width:100%;height:6px;margin-top:5px;accent-color:var(--warm,#cbbb9e)";
+  $("#playing-status").after(bookProgress);
+  function showBookProgress(label, detail) {
+    bookProgress.hidden = false;
+    bookProgress.setAttribute("aria-label", label);
+    bookProgress.max = detail?.total || 1;
+    if (detail?.total) bookProgress.value = detail.completed;
+    else bookProgress.removeAttribute("value");
+  }
   function remaining() { return Math.max(0, state.deadline - Date.now()); }
   function remainingLabel() {
     const seconds = Math.ceil(remaining() / 1000);
@@ -88,6 +100,10 @@
   }
   function tick() {
     if (!session) return;
+    if (session.preparingChapter) {
+      setStatus(state.playing ? session.voiceStatus : (session.pausedStatus || "已暂停准备"));
+      return;
+    }
     if(fileAudio)fileAudio.volume=state.volume*Math.min(1,remaining()/5000);
     pacedAudio?.volume(state.volume*Math.min(1,remaining()/5000));
     bookVoice?.volume(state.volume*Math.min(1,remaining()/5000));
@@ -253,7 +269,7 @@
   }
   function stopSession(message = "已经关好了。晚安。", show = true) {
     operation++; releaseSound(); session = null; state.playing = false; state.deadline = 0;
-    clearInterval(uiClock); $("#player").hidden = true; document.body.classList.remove("has-player");
+    clearInterval(uiClock); bookProgress.hidden = true; $("#player").hidden = true; document.body.classList.remove("has-player");
     updateControls(); if (show) showToast(message);
   }
   function finishSession(message) { stopSession(message); const status = $("#panel-status"); if(status)status.textContent=message; }
@@ -299,7 +315,7 @@
       showToast("这个浏览器没有设备朗读功能。可以换手机自带浏览器打开。"); return;
     }
     const op = ++operation;
-    session = {kind,title,mode:activeMode,...options,breathStart:Date.now(),position:0};
+    session = {kind,title,mode:activeMode,...options,breathStart:Date.now(),position:0,preparingChapter: kind === "book-voice" && options.wholeChapter};
     if (kind !== "speech" && (kind !== "quiet" || options.sound !== "silent")) {
       try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch {}
     }
@@ -322,12 +338,24 @@
           ...options, pace, mobile: mobileAudio,
           status: (status, detail) => {
             if (op !== operation) return;
+            if (status === "loading" || status === "caching" || status === "renderProgress") {
+              const label = status === "loading" ? "下载语音包" : status === "caching" ? "整章缓存" : "语音合成";
+              showBookProgress(label, detail);
+              if (status !== "renderProgress") session.voiceStatus = detail?.total
+                ? `${label} ${Math.floor(detail.completed / detail.total * 100)}% · ${detail.completed}/${detail.total}` : "准备语音包…";
+              tick();
+              return;
+            }
+            if (session.preparingChapter && ["manual", "playing"].includes(status)) {
+              session.preparingChapter = false;
+              state.deadline = Date.now() + state.minutes * 60000;
+              bookProgress.hidden = true;
+            }
             if (status === "manual") {
               session.voiceStatus = "轻声读给你听";
               pauseSession("声音准备好了 · 点继续播放");
             } else {
-              session.voiceStatus = status === "loading" && detail?.total
-                ? `准备本机语音 ${detail.completed}/${detail.total}` : labels[status];
+              session.voiceStatus = labels[status];
               tick();
             }
           },
@@ -378,7 +406,7 @@
   }
   async function resumeSession() {
     if(!session||state.playing)return;
-    if(remaining()<=0){stopSession("定时已经结束。今晚就到这里。");return;}
+    if(!session.preparingChapter && remaining()<=0){stopSession("定时已经结束。今晚就到这里。");return;}
     const op=operation;state.playing=true;session.pausedStatus="";session.breathStart=Date.now();updateControls();
     try{
       if(session.kind==="speech")speakPart();
@@ -409,7 +437,7 @@
   });
   document.addEventListener("visibilitychange",()=>{
     if(document.hidden){pauseSession("已在后台暂停 · 返回后可继续");if(recorder?.state==="recording")stopRecording();}
-    else {if(session&&remaining()<=0)stopSession("定时已经结束。晚安。");loadVoices();}
+    else {if(session&&!session.preparingChapter&&remaining()<=0)stopSession("定时已经结束。晚安。");loadVoices();}
   });
   window.addEventListener("pagehide",()=>{stopSession("",false);stopRecording();});
 
