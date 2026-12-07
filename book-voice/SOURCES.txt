@@ -1,0 +1,21 @@
+晚安小屋书架实时语音
+
+中文语音合成采用 OpenMOSS/MOSS-TTS-Nano，Apache-2.0。
+https://github.com/OpenMOSS/MOSS-TTS-Nano
+https://huggingface.co/REALBITS/MOSS-TTS-Nano-100M-ONNX-int8
+https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX
+
+自然男声（Zhiming）和深夜女声（Lingyu）使用 MOSS-TTS-Nano 的预设。
+Qwen 温柔女声参考 Qwen3-TTS 1.7B 的 Serena 试听。
+CosyVoice 自然讲述参考 Fun-CosyVoice3-0.5B-2512 试听。
+试听为原先批准的 AI 合成音频。后两款实时朗读由 MOSS 依据试听声线合成。
+https://github.com/QwenLM/Qwen3-TTS
+https://github.com/QwenAudio/CosyVoice
+
+浏览器推理使用 ONNX Runtime Web 1.23.2（MIT）和
+@sctg/sentencepiece-js 1.3.3（Apache-2.0）。SentencePiece 模块调整了
+浏览器环境的导入并移除了本项目未使用的预置模型。
+https://github.com/microsoft/onnxruntime
+https://github.com/sctg-development/sentencepiece-js
+
+网页从本站读取分包模型，单文件版将同一模型装入 HTML。AI 语音在浏览器内生成，书籍正文保存在本机。

@@ -1,0 +1,29 @@
+晚安小屋 · 夜读书架与声音
+
+《红楼梦》及《聊斋志异》使用 Project Gutenberg / GITenberg 的古典原文。
+《红楼梦》 https://github.com/GITenberg/---_24264 （电子书 24264）
+《聊斋志异》 https://github.com/GITenberg/Liao-Zhai-Zhi-Yi_51828 （电子书 51828）
+TXT 下载随附电子书原始署名与许可。网页朗读版仅按正文标题和长度分节。
+
+《资本论》第一卷中文导读为晚安小屋自编。中文原文参考链接为中文马克思主义文库。
+https://www.marxists.org/chinese/marx/capital/index.htm
+历史英译本 PDF 来自 Online Library of Liberty，为 Samuel Moore 和 Edward Aveling 英译本，保留原 PDF 的版权页和使用说明。
+https://oll-resources.s3.us-east-2.amazonaws.com/oll3/store/titles/965/Marx_0445-01_EBk_v6.0.pdf
+
+考公每日练习为自编，题型参考国家公务员局 2026 年度公共科目笔试大纲，具体招考要求请查看当年官方公告。
+https://www.forestry.gov.cn/c/www/gsgg/645383.jhtml
+
+《末班车没有终点》为晚安小屋原创三章连载。
+近年的网文通过作者或平台正版入口阅读。
+《罪名不朽》关联作者番茄作品页 https://fanqienovel.com/author-page/3518085546393287
+《神秘复苏》 https://book.qidian.com/info/1012584111/
+
+混音的独立音量、渐入和定时参考 Moodist 的公开设计。本页环境声音独立程序生成。
+https://github.com/remvze/moodist
+旁白速度处理参考 FFmpeg silencedetect 的检测思路；浏览器在低能量间隙插入静音，已解码发声部分保持原速。
+https://ffmpeg.org/ffmpeg-filters.html#silencedetect
+柔化使用两个轻度 Web Audio 滤波器，切换时平滑调整高频，维持原始音高与语速。
+https://developer.mozilla.org/docs/Web/API/BiquadFilterNode
+
+旧四种音色为预制 AI 合成，肖战AI为合成朗读。速度在下次播放时应用，柔化可实时切换。
+导入的 TXT 和粘贴书籍保存在当前浏览器；朗读由用户选择的设备语音处理。
