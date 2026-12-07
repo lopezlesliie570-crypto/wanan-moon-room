@@ -16,7 +16,7 @@
 
   function getWorker() {
     if (worker) return worker;
-    worker = new Worker(new URL("worker.mjs?v=mobile-local-voice-1", base), { type: "module" });
+    worker = new Worker(new URL("worker.mjs?v=mobile-local-voice-2", base), { type: "module" });
     worker.onmessage = ({ data }) => {
       const request = requests.get(data.id);
       if (!request) return;
