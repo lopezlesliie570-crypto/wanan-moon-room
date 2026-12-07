@@ -11,33 +11,60 @@ const graphs = [
 ];
 const books = new Map();
 let loading;
+let assetCache;
+let gzipReader;
 
 function send(id, type, extra = {}, transfer = []) {
   postMessage({ id, type, ...extra }, transfer);
 }
 
-async function fetchFile(url) {
-  const response = await fetch(url, { credentials: "omit", cache: "force-cache", signal: AbortSignal.timeout?.(120000) });
-  if (!response.ok) throw new Error("语音文件读取失败。");
-  return new Uint8Array(await response.arrayBuffer());
+async function fetchFile(url, { compressed = false, size } = {}) {
+  assetCache ||= globalThis.caches?.open("moon-room-book-model-v2").catch(() => null) || Promise.resolve(null);
+  const cache = compressed ? await assetCache : null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 65000);
+    try {
+      const saved = attempt === 0 ? await cache?.match(url).catch(() => null) : null;
+      const response = saved || await fetch(url, {
+        credentials: "omit", cache: attempt === 0 ? "force-cache" : "reload", signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const copy = !saved && cache ? response.clone() : null;
+      let bytes;
+      if (compressed && globalThis.DecompressionStream && response.body) {
+        const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+        bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+      } else {
+        bytes = new Uint8Array(await response.arrayBuffer());
+        if (compressed) {
+          gzipReader ||= import("./pako.esm.mjs");
+          bytes = (await gzipReader).ungzip(bytes);
+        }
+      }
+      if (size !== undefined && bytes.length !== size) throw new Error("语音文件大小不符");
+      if (copy) await cache.put(url, copy).catch(() => {});
+      return bytes;
+    } catch (error) {
+      await cache?.delete(url).catch(() => {});
+      if (attempt === 2) throw new Error(`语音包文件未能读取（${url.pathname.split("/").at(-1)}）。请返回后重试，已缓存的分卷可以继续使用。`, { cause: error });
+      await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 350));
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }
 
-function getWeight(name) {
-  return fetchFile(new URL("weights/" + name, root).href);
+function getWeight(name, options) {
+  return fetchFile(new URL("weights/" + name, root), options);
 }
 
-async function gunzip(bytes) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-async function loadModel(manifest, name) {
+async function loadModel(manifest, name, report) {
   const { length, chunkSize, chunks, layout } = manifest[name];
   const result = new Uint8Array(length);
   const copy = async (file, index) => {
-    const bytes = await gunzip(await getWeight(file));
     const offset = index * chunkSize;
-    if (bytes.length !== Math.min(chunkSize, length - offset)) throw new Error("语音文件不完整。");
+    const bytes = await getWeight(file, { compressed: true, size: Math.min(chunkSize, length - offset) });
     if (layout === "byte-plane-4") {
       const lane = bytes.length / 4;
       for (let row = 0; row < lane; row++) {
@@ -48,6 +75,7 @@ async function loadModel(manifest, name) {
         result[position + 3] = bytes[3 * lane + row];
       }
     } else result.set(bytes, offset);
+    report();
   };
   for (let start = 0; start < chunks.length; start += 3) {
     await Promise.all(chunks.slice(start, start + 3).map((file, index) => copy(file, start + index)));
@@ -55,20 +83,24 @@ async function loadModel(manifest, name) {
   return result;
 }
 
-async function initialize() {
+async function initialize(status) {
   ort.env.wasm.wasmPaths = root.href;
-  ort.env.wasm.wasmBinary = await gunzip(await fetchFile(new URL("ort-wasm-simd-threaded.wasm.bin", root).href));
   ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
   const sessions = {};
   const sidecars = new Map();
   try {
-    const [voiceResponse, tokenizerBytes, modelManifest] = await Promise.all([
-      fetch(new URL("voices.json", root)),
-      fetchFile(new URL("tokenizer.model", root).href),
+    const [voiceBytes, tokenizerBytes, modelManifest, wasm] = await Promise.all([
+      fetchFile(new URL("voices.json?v=six-voices-1", root)),
+      fetchFile(new URL("tokenizer.model", root)),
       getWeight("manifest.json").then(bytes => JSON.parse(new TextDecoder().decode(bytes))),
+      fetchFile(new URL("ort-wasm-simd-threaded.wasm.bin", root), { compressed: true }),
     ]);
-    if (!voiceResponse.ok) throw new Error("找不到书架音色文件。");
-    const prompts = await voiceResponse.json();
+    ort.env.wasm.wasmBinary = wasm;
+    const prompts = JSON.parse(new TextDecoder().decode(voiceBytes));
+    const total = 1 + Object.values(modelManifest).reduce((count, asset) => count + asset.chunks.length, 0);
+    let completed = 0;
+    const report = () => status(++completed, total);
+    report();
     let base64Input = "";
     for (let start = 0; start < tokenizerBytes.length; start += 8192) {
       base64Input += String.fromCharCode(...tokenizerBytes.subarray(start, start + 8192));
@@ -76,8 +108,8 @@ async function initialize() {
     const tokenizer = new SentencePieceProcessor();
     await tokenizer.loadFromB64StringModel(btoa(base64Input));
     for (const [key, model, weights] of graphs) {
-      if (!sidecars.has(weights)) sidecars.set(weights, loadModel(modelManifest, weights));
-      const [graph, data] = await Promise.all([loadModel(modelManifest, model), sidecars.get(weights)]);
+      if (!sidecars.has(weights)) sidecars.set(weights, loadModel(modelManifest, weights, report));
+      const [graph, data] = await Promise.all([loadModel(modelManifest, model, report), sidecars.get(weights)]);
       sessions[key] = await ort.InferenceSession.create(graph, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "basic",
@@ -217,7 +249,7 @@ self.onmessage = ({ data }) => {
     try {
       if (!loading) {
         send(id, "loading");
-        loading = initialize().catch(error => { loading = null; throw error; });
+        loading = initialize((completed, total) => send(id, "loading", { completed, total })).catch(error => { loading = null; throw error; });
       }
       const engine = await loading;
       if (!books.has(id)) return;
@@ -229,7 +261,8 @@ self.onmessage = ({ data }) => {
       }
     } catch (error) {
       if (books.has(id)) {
-        const message = "书架音色暂时无法启动。可返回本章选择「用设备朗读」。";
+        const message = /语音包|无法解压/.test(error.message)
+          ? error.message : "这台设备暂时无法运行书架模型。请保持页面在前台，或用新版系统浏览器打开后重试。";
         console.error("Book voice runtime", error);
         send(id, "error", { message });
       }
