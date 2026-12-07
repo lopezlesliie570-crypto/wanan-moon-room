@@ -3,6 +3,9 @@ import { SentencePieceProcessor } from "./sentencepiece.mjs";
 
 // Prompt and tensor layout adapted from OpenMOSS/MOSS-TTS-Nano, Apache-2.0.
 const root = new URL("./", import.meta.url);
+const modelMirror = root.origin === "https://lopezlesliie570-crypto.github.io"
+  ? new URL("https://cdn.jsdelivr.net/gh/lopezlesliie570-crypto/wanan-moon-room@c95bde122c112dcd4381f4c99d9d85acb2b194e7/book-voice/")
+  : null;
 const graphs = [
   ["prefill", "moss_tts_prefill.onnx", "moss_tts_global_shared_int8.data"],
   ["decode", "moss_tts_decode_step.onnx", "moss_tts_global_shared_int8.data"],
@@ -13,6 +16,7 @@ const books = new Map();
 let loading;
 let assetCache;
 let gzipReader;
+let mirrorDigests;
 
 function send(id, type, extra = {}, transfer = []) {
   postMessage({ id, type, ...extra }, transfer);
@@ -21,29 +25,44 @@ function send(id, type, extra = {}, transfer = []) {
 async function fetchFile(url, { compressed = false, size } = {}) {
   assetCache ||= globalThis.caches?.open("moon-room-book-model-v2").catch(() => null) || Promise.resolve(null);
   const cache = compressed ? await assetCache : null;
+  const relativePath = url.pathname.slice(root.pathname.length);
+  const digests = compressed && modelMirror && globalThis.crypto?.subtle ? await (mirrorDigests ||= fetchFile(
+    new URL("model-mirror-sha256.json?v=1", root),
+  ).then(bytes => JSON.parse(new TextDecoder().decode(bytes))).catch(() => null)) : null;
+  const digest = digests?.[relativePath];
   for (let attempt = 0; attempt < 3; attempt++) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 65000);
     try {
       const saved = attempt === 0 ? await cache?.match(url).catch(() => null) : null;
-      const response = saved || await fetch(url, {
+      const fromMirror = !saved && digest && attempt !== 1;
+      const source = fromMirror ? new URL(relativePath, modelMirror) : url;
+      const response = saved || await fetch(source, {
         credentials: "omit", cache: attempt === 0 ? "force-cache" : "reload", signal: controller.signal,
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const copy = !saved && cache ? response.clone() : null;
+      let wire = response;
+      if (fromMirror) {
+        const binary = await response.arrayBuffer();
+        const hash = await crypto.subtle.digest("SHA-256", binary);
+        const hex = [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+        if (hex !== digest) throw new Error("镜像分卷校验失败");
+        wire = new Response(binary);
+      }
       let bytes;
-      if (compressed && globalThis.DecompressionStream && response.body) {
-        const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+      if (compressed && globalThis.DecompressionStream && wire.body) {
+        const stream = wire.body.pipeThrough(new DecompressionStream("gzip"));
         bytes = new Uint8Array(await new Response(stream).arrayBuffer());
       } else {
-        bytes = new Uint8Array(await response.arrayBuffer());
+        bytes = new Uint8Array(await wire.arrayBuffer());
         if (compressed) {
           gzipReader ||= import("./pako.esm.mjs");
           bytes = (await gzipReader).ungzip(bytes);
         }
       }
       if (size !== undefined && bytes.length !== size) throw new Error("语音文件大小不符");
-      if (copy) await cache.put(url, copy).catch(() => {});
+      if (copy) void cache.put(url, copy).catch(() => {});
       return bytes;
     } catch (error) {
       await cache?.delete(url).catch(() => {});
@@ -77,9 +96,13 @@ async function loadModel(manifest, name, report) {
     } else result.set(bytes, offset);
     report();
   };
-  for (let start = 0; start < chunks.length; start += 3) {
-    await Promise.all(chunks.slice(start, start + 3).map((file, index) => copy(file, start + index)));
-  }
+  let next = 0;
+  await Promise.all(Array.from({length: Math.min(3, chunks.length)}, async () => {
+    while (next < chunks.length) {
+      const index = next++;
+      await copy(chunks[index], index);
+    }
+  }));
   return result;
 }
 
